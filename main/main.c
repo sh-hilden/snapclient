@@ -1307,6 +1307,29 @@ static void http_get_task(void *pvParameters) {
 /**
  *
  */
+#if CONFIG_ENABLE_LINEIN_PASSTHROUGH
+// ES8388 analog output volume (LOUT1/ROUT1); es8388_init default is 0x1E (0 dB).
+extern esp_err_t es8388_write_reg(uint8_t reg_add, uint8_t data);
+#define ES8388_REG_LOUT1VOL 0x2e
+#define ES8388_REG_ROUT1VOL 0x2f
+#define LINEIN_OUT_VOL_MAX 0x1E
+#define LINEIN_OUT_VOL_MIN 0x00
+#define LINEIN_FADE_STEP_MS 4
+
+// Soft-fade the analog output when switching between multiroom audio and
+// line-in passthrough, so the transition has no audible click/pop.
+static void linein_output_fade(int from, int to) {
+  int dir = (to > from) ? 1 : -1;
+  for (int v = from; v != to; v += dir) {
+    es8388_write_reg(ES8388_REG_LOUT1VOL, (uint8_t)v);
+    es8388_write_reg(ES8388_REG_ROUT1VOL, (uint8_t)v);
+    vTaskDelay(pdMS_TO_TICKS(LINEIN_FADE_STEP_MS));
+  }
+  es8388_write_reg(ES8388_REG_LOUT1VOL, (uint8_t)to);
+  es8388_write_reg(ES8388_REG_ROUT1VOL, (uint8_t)to);
+}
+#endif
+
 static void dac_control_task(audio_board_handle_t board_handle,
                              QueueHandle_t audioQHdl) {
   audioDACdata_t dac_data;
@@ -1326,7 +1349,17 @@ static void dac_control_task(audio_board_handle_t board_handle,
         audio_hal_set_volume(board_handle->audio_hal, dac_data.volume);
       }
       if (dac_data.enabled != dac_data_old.enabled) {
+#if CONFIG_ENABLE_LINEIN_PASSTHROUGH
+        // fade the output down before switching source (avoids click/pop)
+        linein_output_fade(LINEIN_OUT_VOL_MAX, LINEIN_OUT_VOL_MIN);
+#endif
         if (dac_data.enabled) {
+#if CONFIG_ENABLE_LINEIN_PASSTHROUGH
+          // playback starts: disable analog line-in passthrough (no mixing)
+          audio_hal_ctrl_codec(board_handle->audio_hal,
+                               AUDIO_HAL_CODEC_MODE_LINE_IN,
+                               AUDIO_HAL_CTRL_STOP);
+#endif
           audio_hal_ctrl_codec(board_handle->audio_hal,
                                AUDIO_HAL_CODEC_MODE_DECODE,
                                AUDIO_HAL_CTRL_START);
@@ -1334,7 +1367,17 @@ static void dac_control_task(audio_board_handle_t board_handle,
           audio_hal_ctrl_codec(board_handle->audio_hal,
                                AUDIO_HAL_CODEC_MODE_DECODE,
                                AUDIO_HAL_CTRL_STOP);
+#if CONFIG_ENABLE_LINEIN_PASSTHROUGH
+          // idle: route analog line-in (LIN2/RIN2) to the output
+          audio_hal_ctrl_codec(board_handle->audio_hal,
+                               AUDIO_HAL_CODEC_MODE_LINE_IN,
+                               AUDIO_HAL_CTRL_START);
+#endif
         }
+#if CONFIG_ENABLE_LINEIN_PASSTHROUGH
+        // fade the output back up on the newly selected source
+        linein_output_fade(LINEIN_OUT_VOL_MIN, LINEIN_OUT_VOL_MAX);
+#endif
       }
       dac_data_old = dac_data;
     }
@@ -1462,6 +1505,13 @@ void app_main(void) {
                        AUDIO_HAL_CTRL_STOP);
   audio_hal_set_mute(board_handle->audio_hal,
                      true);  // ensure no noise is sent after firmware crash
+
+#if CONFIG_ENABLE_LINEIN_PASSTHROUGH
+  // Idle at boot: route analog line-in to the output so a local source is
+  // audible until the first multiroom playback starts.
+  audio_hal_ctrl_codec(board_handle->audio_hal, AUDIO_HAL_CODEC_MODE_LINE_IN,
+                       AUDIO_HAL_CTRL_START);
+#endif
 
 #if CONFIG_AUDIO_BOARD_CUSTOM && CONFIG_DAC_ADAU1961
   if (tx_chan) {

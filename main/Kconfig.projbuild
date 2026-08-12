@@ -37,6 +37,16 @@ menu "Snapclient Configuration"
         help
             Name of the client to register the snapserver.
 
+    config ENABLE_LINEIN_PASSTHROUGH
+        bool "Analog line-in passthrough when idle"
+        default n
+        help
+            When the Snapcast stream is idle, route the ES8388 analog
+            line-in (LIN2/RIN2) to the output mixer so a local analog
+            source is heard on the speakers. It is switched off automatically
+            while multiroom audio is playing (no mixing). Requires an
+            ES8388-based board (e.g. AI-Thinker ESP32-A1S Audio Kit).
+
 	menu "HTTP Server Setting"
 		config WEB_PORT
 			int "User interface HTTP Server Port"
