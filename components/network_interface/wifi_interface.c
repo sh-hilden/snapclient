@@ -197,7 +197,7 @@ void wifi_start(void) {
   esp_wifi_set_default_wifi_sta_handlers();
 
   // esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
-  //   esp_wifi_set_ps(WIFI_PS_NONE);
+  esp_wifi_set_ps(WIFI_PS_NONE);  // multiroom: WLAN-Power-Save AUS gegen Audio-Aussetzer
 
 #if ENABLE_WIFI_PROVISIONING
   /* Start Wi-Fi station */
