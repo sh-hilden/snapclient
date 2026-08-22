@@ -337,13 +337,18 @@ esp_err_t es8388_init(audio_hal_codec_config_t *cfg) {
                               // clock, ADC LRCK as internal LRCK
 
   res |= es_write_reg(ES8388_ADDR, ES8388_DACCONTROL23, 0x00);  // vroi=0
-  res |= es_write_reg(
-      ES8388_ADDR, ES8388_DACCONTROL24,
-      0x1E);  // Set L1 R1 L2 R2 volume. 0x00: -30dB, 0x1E: 0dB, 0x21: 3dB
-  res |= es_write_reg(ES8388_ADDR, ES8388_DACCONTROL25, 0x1E);
+  // Output-stage volume (LOUT/ROUT). 0x00:-45dB, 0x1E:0dB, 0x21:+4.5dB.
+  // Configurable via CONFIG_ES8388_DAC_OUTPUT_VOL to drive a weak power amp.
+#if defined(CONFIG_ES8388_DAC_OUTPUT_VOL)
+  uint8_t out_vol = CONFIG_ES8388_DAC_OUTPUT_VOL;
+#else
+  uint8_t out_vol = 0x1E;
+#endif
+  res |= es_write_reg(ES8388_ADDR, ES8388_DACCONTROL24, out_vol);
+  res |= es_write_reg(ES8388_ADDR, ES8388_DACCONTROL25, out_vol);
 #if defined(CONFIG_ESP_AI_THINKER_ES8388_BOARD)
-  res |= es_write_reg(ES8388_ADDR, ES8388_DACCONTROL26, 0x1E);
-  res |= es_write_reg(ES8388_ADDR, ES8388_DACCONTROL27, 0x1E);
+  res |= es_write_reg(ES8388_ADDR, ES8388_DACCONTROL26, out_vol);
+  res |= es_write_reg(ES8388_ADDR, ES8388_DACCONTROL27, out_vol);
 #else
   res |= es_write_reg(ES8388_ADDR, ES8388_DACCONTROL26, 0x00);
   res |= es_write_reg(ES8388_ADDR, ES8388_DACCONTROL27, 0x00);

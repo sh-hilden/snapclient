@@ -47,6 +47,19 @@ menu "Snapclient Configuration"
             while multiroom audio is playing (no mixing). Requires an
             ES8388-based board (e.g. AI-Thinker ESP32-A1S Audio Kit).
 
+    config ES8388_DAC_OUTPUT_VOL
+        int "ES8388 output stage volume (LOUT/ROUT register)"
+        range 0 33
+        default 30
+        help
+            Analog output-buffer level of the ES8388 (registers
+            DACCONTROL24..27). 0 = -45 dB, 30 (0x1E) = 0 dB (chip default),
+            33 (0x21) = +4.5 dB (maximum). Raise this to drive a weak/low-
+            sensitivity power amp closer to full output. Each step is 1.5 dB.
+            Note: this is analog output-buffer gain; on loud full-scale
+            material values above 0 dB may approach the buffer's clipping
+            point -- back off a few steps if you hear distortion.
+
 	menu "HTTP Server Setting"
 		config WEB_PORT
 			int "User interface HTTP Server Port"
