@@ -268,6 +268,18 @@ esp_err_t es8388_config_dac_output(es_dac_output_t output);
 esp_err_t es8388_write_reg(uint8_t reg_add, uint8_t data);
 
 /**
+ * @brief Read a single ES8388 register (for state verification / watchdog)
+ *
+ * @param reg_add register address
+ * @param p_data  out: register value
+ *
+ * @return
+ *     - ESP_FAIL Parameter/bus error
+ *     - ESP_OK   Success
+ */
+esp_err_t es8388_read_reg(uint8_t reg_add, uint8_t *p_data);
+
+/**
  * @brief Print all ES8388 registers
  *
  * @return

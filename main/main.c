@@ -35,6 +35,10 @@
 
 #include "esp32_udp_logger.h"
 
+#if defined(CONFIG_ESP_AI_THINKER_ES8388_BOARD)
+#include "es8388.h"  // codec register readback for the audio watchdog
+#endif
+
 // Web socket server
 // #include "websocket_if.h"
 // #include "websocket_server.h"
@@ -1307,6 +1311,67 @@ static void http_get_task(void *pvParameters) {
 /**
  *
  */
+extern volatile uint32_t g_audio_i2s_seq;  // audio->I2S progress, from player.c
+
+// Audio watchdog. The stuck-silent failure leaves the client "connected &
+// playing" on the server while no sound comes out and the firmware logs
+// nothing: the ES8388 sits in the wrong state (or the I2S path stalls). While
+// the DAC is enabled we periodically verify (a) the codec is actually in the
+// DECODE playing state and (b) audio is still flowing to I2S. On codec drift we
+// re-assert DECODE (gentle: no CHIPPOWER reset); if it stays unhealthy we
+// reboot, which reliably recovers. Every action is logged loudly so a future
+// occurrence is visible in the UDP logs instead of silent.
+#define AUDIO_WD_FAIL_LIMIT 3
+
+static void audio_watchdog_tick(audio_board_handle_t board_handle, bool mute,
+                                int *fail, uint32_t *last_i2s) {
+  bool codec_ok = true;
+  uint8_t pwr = 0, c21 = 0, c16 = 0;
+#if defined(CONFIG_ESP_AI_THINKER_ES8388_BOARD)
+  es8388_read_reg(ES8388_DACPOWER, &pwr);      // playing DAC power: 0x3c
+  es8388_read_reg(ES8388_DACCONTROL21, &c21);  // DAC mode 0x80 (LINE = 0xC0)
+  es8388_read_reg(ES8388_DACCONTROL16, &c16);  // DAC-only 0x00 (LIN bypass 0x09)
+  codec_ok = (pwr == 0x3c) && (c21 == 0x80) && (c16 == 0x00);
+#endif
+  uint32_t seq = g_audio_i2s_seq;
+  bool i2s_flowing = (seq != *last_i2s);
+  *last_i2s = seq;
+
+  if (codec_ok && i2s_flowing) {
+    if (*fail) {
+      ESP_LOGI(TAG, "AUDIO WATCHDOG: healthy again, clearing fail count");
+    }
+    *fail = 0;
+    return;
+  }
+
+  (*fail)++;
+  ESP_LOGW(TAG,
+           "AUDIO WATCHDOG: playing but unhealthy (#%d): codec_ok=%d "
+           "DACPOWER=0x%02x DC21=0x%02x DC16=0x%02x i2s_flowing=%d",
+           *fail, codec_ok, pwr, c21, c16, i2s_flowing);
+
+#if defined(CONFIG_ESP_AI_THINKER_ES8388_BOARD)
+  if (!codec_ok) {
+    // Re-assert the DECODE playing state. DACCONTROL21 already ends at 0x80 so
+    // this triggers no CHIPPOWER state-machine reset. Restore server mute after.
+    audio_hal_ctrl_codec(board_handle->audio_hal, AUDIO_HAL_CODEC_MODE_LINE_IN,
+                         AUDIO_HAL_CTRL_STOP);
+    audio_hal_ctrl_codec(board_handle->audio_hal, AUDIO_HAL_CODEC_MODE_DECODE,
+                         AUDIO_HAL_CTRL_START);
+    audio_hal_set_mute(board_handle->audio_hal, mute);
+    ESP_LOGW(TAG, "AUDIO WATCHDOG: re-asserted DECODE codec state");
+  }
+#endif
+
+  if (*fail >= AUDIO_WD_FAIL_LIMIT) {
+    ESP_LOGE(TAG, "AUDIO WATCHDOG: still unhealthy after %d checks -> reboot",
+             *fail);
+    vTaskDelay(pdMS_TO_TICKS(80));  // let the log flush over UDP first
+    esp_restart();
+  }
+}
+
 static void dac_control_task(audio_board_handle_t board_handle,
                              QueueHandle_t audioQHdl) {
   audioDACdata_t dac_data;
@@ -1315,6 +1380,9 @@ static void dac_control_task(audio_board_handle_t board_handle,
       .volume = -1,
       .enabled = false,
   };
+  int wd_fail = 0;
+  uint32_t wd_last_i2s = 0;
+  const TickType_t wd_interval = pdMS_TO_TICKS(3000);
 #if CONFIG_ENABLE_LINEIN_PASSTHROUGH
   // Line-in passthrough must NOT ride on the player's `enabled` signal, which
   // toggles rapidly during time-resyncs/stream changes. Switching the ES8388
@@ -1332,24 +1400,39 @@ static void dac_control_task(audio_board_handle_t board_handle,
   // TODO: can and should we pass audio_hal_handle_t instead of
   // audio_board_handle_t?
   while (1) {
+    // Pick the block timeout: line-in debounce takes priority; otherwise, while
+    // playing, wake up periodically to run the audio watchdog; else sleep.
+    TickType_t wait;
 #if CONFIG_ENABLE_LINEIN_PASSTHROUGH
-    TickType_t wait = pending_linein ? linein_debounce : portMAX_DELAY;
+    if (pending_linein) {
+      wait = linein_debounce;
+    } else
+#endif
+        if (dac_data_old.enabled) {
+      wait = wd_interval;
+    } else {
+      wait = portMAX_DELAY;
+    }
+
     if (xQueueReceive(audioQHdl, &dac_data, wait) != pdTRUE) {
-      // Debounce elapsed with no new state -> genuinely idle: engage line-in.
+      // Timeout: no state change from the player.
+#if CONFIG_ENABLE_LINEIN_PASSTHROUGH
       if (pending_linein) {
+        // Debounce elapsed with no new state -> genuinely idle: engage line-in.
         audio_hal_ctrl_codec(board_handle->audio_hal,
                              AUDIO_HAL_CODEC_MODE_LINE_IN,
                              AUDIO_HAL_CTRL_START);
         linein_active = true;
         pending_linein = false;
+        continue;
+      }
+#endif
+      if (dac_data_old.enabled) {
+        audio_watchdog_tick(board_handle, dac_data_old.mute, &wd_fail,
+                            &wd_last_i2s);
       }
       continue;
     }
-#else
-    if (xQueueReceive(audioQHdl, &dac_data, portMAX_DELAY) != pdTRUE) {
-      continue;
-    }
-#endif
     if (dac_data.mute != dac_data_old.mute) {
       audio_hal_set_mute(board_handle->audio_hal, dac_data.mute);
     }
@@ -1358,9 +1441,12 @@ static void dac_control_task(audio_board_handle_t board_handle,
     }
     if (dac_data.enabled != dac_data_old.enabled) {
       if (dac_data.enabled) {
+        // playback (re)starts: reset the audio watchdog baseline.
+        wd_fail = 0;
+        wd_last_i2s = g_audio_i2s_seq;
 #if CONFIG_ENABLE_LINEIN_PASSTHROUGH
-        // playback (re)starts: cancel any deferred idle switch and, if we did
-        // enter line-in, leave it (no mixing) before decoding.
+        // cancel any deferred idle switch and, if we did enter line-in, leave
+        // it (no mixing) before decoding.
         pending_linein = false;
         if (linein_active) {
           audio_hal_ctrl_codec(board_handle->audio_hal,

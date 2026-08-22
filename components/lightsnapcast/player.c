@@ -120,6 +120,10 @@ static void player_task(void *pvParameters);
 bool gotSettings = false;
 bool playerstarted = false;
 
+// Monotonic counter of real audio bytes pushed to I2S; read by the audio
+// watchdog in main.c to detect a stalled playback path.
+volatile uint32_t g_audio_i2s_seq = 0;
+
 extern void audio_set_mute(bool mute);
 extern void audio_dac_enable(bool enabled);
 
@@ -1867,6 +1871,7 @@ static void player_task(void *pvParameters) {
 
                 i2s_channel_write(tx_chan, p_payload, i2sWriteLen, &written,
                                   portMAX_DELAY);
+                g_audio_i2s_seq++;
 
                 alreadyWrittenTime_us =
                     1000000LL * (int64_t)(alreadyWritten / framesToBytes) /
@@ -1899,6 +1904,7 @@ static void player_task(void *pvParameters) {
 
                 i2s_channel_write(tx_chan, p_payload, i2sWriteLen, &written,
                                   portMAX_DELAY);
+                g_audio_i2s_seq++;
 
 #if USE_SAMPLE_INSERTION
                 alreadyWritten = written + insertedSamplesWritten;
