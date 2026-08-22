@@ -13,6 +13,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "sdkconfig.h"
+#include "esp_mac.h"
+#include <stdio.h>
 #include "cJSON.h"
 
 static const char *TAG = "settings";
@@ -107,19 +109,27 @@ esp_err_t settings_get_hostname(char *hostname, size_t max_len) {
         }
     }
     
-    // Fall back to CONFIG default
-#ifdef CONFIG_SNAPCLIENT_NAME
-    strncpy(hostname, CONFIG_SNAPCLIENT_NAME, max_len - 1);
-    hostname[max_len - 1] = '\0';
-    ESP_LOGD(TAG, "%s: Hostname from CONFIG: %s", __func__, hostname);
-    err = ESP_OK;
+    // Fall back to a generic, unique default derived from the MAC, so every
+    // unconfigured board identifies itself as a Snapcast receiver with a
+    // unique id (e.g. "snapclient-871a84"). A specific per-room name can still
+    // be stored in NVS (web UI) or renamed server-side in Music Assistant.
+    {
+        uint8_t mac[6] = {0};
+        if (esp_read_mac(mac, ESP_MAC_WIFI_STA) != ESP_OK) {
+            esp_efuse_mac_get_default(mac);
+        }
+#if defined(CONFIG_SNAPCLIENT_NAME)
+        const char *prefix = (CONFIG_SNAPCLIENT_NAME[0] != '\0')
+                                 ? CONFIG_SNAPCLIENT_NAME
+                                 : "snapclient";
 #else
-    // Ultimate fallback
-    strncpy(hostname, "esp32-snapclient", max_len - 1);
-    hostname[max_len - 1] = '\0';
-    ESP_LOGW(TAG, "%s: Using default hostname: %s", __func__, hostname);
-    err = ESP_OK;
+        const char *prefix = "snapclient";
 #endif
+        snprintf(hostname, max_len, "%s-%02x%02x%02x", prefix, mac[3], mac[4],
+                 mac[5]);
+        ESP_LOGI(TAG, "%s: Generated hostname: %s", __func__, hostname);
+        err = ESP_OK;
+    }
     
     xSemaphoreGive(hostname_mutex);
     return err;
