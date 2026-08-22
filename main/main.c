@@ -1307,29 +1307,6 @@ static void http_get_task(void *pvParameters) {
 /**
  *
  */
-#if CONFIG_ENABLE_LINEIN_PASSTHROUGH
-// ES8388 analog output volume (LOUT1/ROUT1); es8388_init default is 0x1E (0 dB).
-extern esp_err_t es8388_write_reg(uint8_t reg_add, uint8_t data);
-#define ES8388_REG_LOUT1VOL 0x2e
-#define ES8388_REG_ROUT1VOL 0x2f
-#define LINEIN_OUT_VOL_MAX 0x1E
-#define LINEIN_OUT_VOL_MIN 0x00
-#define LINEIN_FADE_STEP_MS 4
-
-// Soft-fade the analog output when switching between multiroom audio and
-// line-in passthrough, so the transition has no audible click/pop.
-static void linein_output_fade(int from, int to) {
-  int dir = (to > from) ? 1 : -1;
-  for (int v = from; v != to; v += dir) {
-    es8388_write_reg(ES8388_REG_LOUT1VOL, (uint8_t)v);
-    es8388_write_reg(ES8388_REG_ROUT1VOL, (uint8_t)v);
-    vTaskDelay(pdMS_TO_TICKS(LINEIN_FADE_STEP_MS));
-  }
-  es8388_write_reg(ES8388_REG_LOUT1VOL, (uint8_t)to);
-  es8388_write_reg(ES8388_REG_ROUT1VOL, (uint8_t)to);
-}
-#endif
-
 static void dac_control_task(audio_board_handle_t board_handle,
                              QueueHandle_t audioQHdl) {
   audioDACdata_t dac_data;
@@ -1338,49 +1315,75 @@ static void dac_control_task(audio_board_handle_t board_handle,
       .volume = -1,
       .enabled = false,
   };
+#if CONFIG_ENABLE_LINEIN_PASSTHROUGH
+  // Line-in passthrough must NOT ride on the player's `enabled` signal, which
+  // toggles rapidly during time-resyncs/stream changes. Switching the ES8388
+  // between LINE_IN and DECODE is slow (many I2C writes + a CHIPPOWER state-
+  // machine reset triggered by the DACCONTROL21 change) and, when it lands in
+  // this hot path, coalesces with the queued toggles (xQueueOverwrite, depth 1)
+  // and leaves the codec stuck/silent. So we DEBOUNCE: the codec only enters
+  // line-in after the stream has been genuinely idle for a while, and returns
+  // to DECODE immediately on resume. During playback (incl. resyncs) the codec
+  // never leaves DECODE -> identical to the stable line-in-off baseline.
+  bool linein_active = true;  // boot init started LINE_IN (see app_main)
+  bool pending_linein = false;
+  const TickType_t linein_debounce = pdMS_TO_TICKS(2000);
+#endif
   // TODO: can and should we pass audio_hal_handle_t instead of
   // audio_board_handle_t?
   while (1) {
-    if (xQueueReceive(audioQHdl, &dac_data, portMAX_DELAY) == pdTRUE) {
-      if (dac_data.mute != dac_data_old.mute) {
-        audio_hal_set_mute(board_handle->audio_hal, dac_data.mute);
+#if CONFIG_ENABLE_LINEIN_PASSTHROUGH
+    TickType_t wait = pending_linein ? linein_debounce : portMAX_DELAY;
+    if (xQueueReceive(audioQHdl, &dac_data, wait) != pdTRUE) {
+      // Debounce elapsed with no new state -> genuinely idle: engage line-in.
+      if (pending_linein) {
+        audio_hal_ctrl_codec(board_handle->audio_hal,
+                             AUDIO_HAL_CODEC_MODE_LINE_IN,
+                             AUDIO_HAL_CTRL_START);
+        linein_active = true;
+        pending_linein = false;
       }
-      if (dac_data.volume != dac_data_old.volume) {
-        audio_hal_set_volume(board_handle->audio_hal, dac_data.volume);
-      }
-      if (dac_data.enabled != dac_data_old.enabled) {
-#if CONFIG_ENABLE_LINEIN_PASSTHROUGH
-        // fade the output down before switching source (avoids click/pop)
-        linein_output_fade(LINEIN_OUT_VOL_MAX, LINEIN_OUT_VOL_MIN);
-#endif
-        if (dac_data.enabled) {
-#if CONFIG_ENABLE_LINEIN_PASSTHROUGH
-          // playback starts: disable analog line-in passthrough (no mixing)
-          audio_hal_ctrl_codec(board_handle->audio_hal,
-                               AUDIO_HAL_CODEC_MODE_LINE_IN,
-                               AUDIO_HAL_CTRL_STOP);
-#endif
-          audio_hal_ctrl_codec(board_handle->audio_hal,
-                               AUDIO_HAL_CODEC_MODE_DECODE,
-                               AUDIO_HAL_CTRL_START);
-        } else {
-          audio_hal_ctrl_codec(board_handle->audio_hal,
-                               AUDIO_HAL_CODEC_MODE_DECODE,
-                               AUDIO_HAL_CTRL_STOP);
-#if CONFIG_ENABLE_LINEIN_PASSTHROUGH
-          // idle: route analog line-in (LIN2/RIN2) to the output
-          audio_hal_ctrl_codec(board_handle->audio_hal,
-                               AUDIO_HAL_CODEC_MODE_LINE_IN,
-                               AUDIO_HAL_CTRL_START);
-#endif
-        }
-#if CONFIG_ENABLE_LINEIN_PASSTHROUGH
-        // fade the output back up on the newly selected source
-        linein_output_fade(LINEIN_OUT_VOL_MIN, LINEIN_OUT_VOL_MAX);
-#endif
-      }
-      dac_data_old = dac_data;
+      continue;
     }
+#else
+    if (xQueueReceive(audioQHdl, &dac_data, portMAX_DELAY) != pdTRUE) {
+      continue;
+    }
+#endif
+    if (dac_data.mute != dac_data_old.mute) {
+      audio_hal_set_mute(board_handle->audio_hal, dac_data.mute);
+    }
+    if (dac_data.volume != dac_data_old.volume) {
+      audio_hal_set_volume(board_handle->audio_hal, dac_data.volume);
+    }
+    if (dac_data.enabled != dac_data_old.enabled) {
+      if (dac_data.enabled) {
+#if CONFIG_ENABLE_LINEIN_PASSTHROUGH
+        // playback (re)starts: cancel any deferred idle switch and, if we did
+        // enter line-in, leave it (no mixing) before decoding.
+        pending_linein = false;
+        if (linein_active) {
+          audio_hal_ctrl_codec(board_handle->audio_hal,
+                               AUDIO_HAL_CODEC_MODE_LINE_IN,
+                               AUDIO_HAL_CTRL_STOP);
+          linein_active = false;
+        }
+#endif
+        audio_hal_ctrl_codec(board_handle->audio_hal,
+                             AUDIO_HAL_CODEC_MODE_DECODE,
+                             AUDIO_HAL_CTRL_START);
+      } else {
+        audio_hal_ctrl_codec(board_handle->audio_hal,
+                             AUDIO_HAL_CODEC_MODE_DECODE,
+                             AUDIO_HAL_CTRL_STOP);
+#if CONFIG_ENABLE_LINEIN_PASSTHROUGH
+        // Defer line-in until the stream stays idle past the debounce window;
+        // a resync/resume will cancel this before the codec is ever touched.
+        pending_linein = true;
+#endif
+      }
+    }
+    dac_data_old = dac_data;
   }
 }
 
