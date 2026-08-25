@@ -1337,19 +1337,28 @@ static void audio_watchdog_tick(audio_board_handle_t board_handle, bool mute,
   bool i2s_flowing = (seq != *last_i2s);
   *last_i2s = seq;
 
-  if (codec_ok && i2s_flowing) {
+  // Recovery decisions are driven ONLY by the codec register state, which is a
+  // direct hardware read and reliable. The i2s_flowing counter proved fragile
+  // (it is not incremented on every playback path and would false-trip a reboot
+  // loop while the codec was perfectly fine), so it is now informational only
+  // and can NEVER trigger a reboot on its own.
+  if (codec_ok) {
     if (*fail) {
-      ESP_LOGI(TAG, "AUDIO WATCHDOG: healthy again, clearing fail count");
+      ESP_LOGI(TAG, "AUDIO WATCHDOG: codec healthy again, clearing fail count");
     }
     *fail = 0;
+    if (!i2s_flowing) {
+      ESP_LOGD(TAG,
+               "AUDIO WATCHDOG: codec OK but i2s counter static (info only)");
+    }
     return;
   }
 
   (*fail)++;
   ESP_LOGW(TAG,
-           "AUDIO WATCHDOG: playing but unhealthy (#%d): codec_ok=%d "
+           "AUDIO WATCHDOG: codec drift (#%d): "
            "DACPOWER=0x%02x DC21=0x%02x DC16=0x%02x i2s_flowing=%d",
-           *fail, codec_ok, pwr, c21, c16, i2s_flowing);
+           *fail, pwr, c21, c16, i2s_flowing);
 
 #if defined(CONFIG_ESP_AI_THINKER_ES8388_BOARD)
   if (!codec_ok) {
