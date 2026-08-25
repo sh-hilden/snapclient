@@ -12,12 +12,14 @@
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_netif_types.h"
+#include "esp_system.h"  // esp_restart() for the offline watchdog
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "esp_wifi_types.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/portmacro.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"  // xTaskCreate/vTaskDelay for the offline watchdog
 #include "network_interface.h"
 #include "nvs_flash.h"
 #include "sdkconfig.h"
@@ -177,11 +179,52 @@ bool wifi_get_ip(esp_netif_ip_info_t *ip) {
   return _connected;
 }
 
+/*
+ * Offline watchdog: last-resort recovery if the station never regains an IP.
+ * With WIFI_MAXIMUM_RETRY=0 the event handler already retries forever, but if
+ * the WiFi stack ever wedges the board would sit offline until manually power-
+ * cycled. This reboots after a long, continuous offline period. It is armed
+ * only after an initial grace period and requires a SUSTAINED offline state, so
+ * it never fights a normal (re)connect and cannot cause a reboot loop while the
+ * link is working. A reboot while the AP is genuinely down can only help.
+ */
+#define WIFI_OFFLINE_GRACE_MS 45000
+#define WIFI_OFFLINE_CHECK_MS 5000
+#define WIFI_OFFLINE_REBOOT_S 120
+
+static void wifi_offline_watchdog_task(void *pv) {
+  (void)pv;
+  vTaskDelay(pdMS_TO_TICKS(WIFI_OFFLINE_GRACE_MS));
+  int offline_s = 0;
+  for (;;) {
+    if (wifi_get_ip(NULL)) {
+      offline_s = 0;
+    } else {
+      offline_s += WIFI_OFFLINE_CHECK_MS / 1000;
+      ESP_LOGW(TAG, "WiFi offline watchdog: no IP for %ds", offline_s);
+      if (offline_s >= WIFI_OFFLINE_REBOOT_S) {
+        ESP_LOGE(TAG, "WiFi offline >= %ds -> reboot to recover",
+                 WIFI_OFFLINE_REBOOT_S);
+        vTaskDelay(pdMS_TO_TICKS(100));
+        esp_restart();
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(WIFI_OFFLINE_CHECK_MS));
+  }
+}
+
 /**
  */
 void wifi_start(void) {
   if (!connIpSemaphoreHandle) {
     connIpSemaphoreHandle = xSemaphoreCreateMutex();
+  }
+
+  static bool offline_wd_started = false;
+  if (!offline_wd_started) {
+    offline_wd_started = true;
+    xTaskCreate(wifi_offline_watchdog_task, "wifi_offline_wd", 2560, NULL,
+                tskIDLE_PRIORITY + 1, NULL);
   }
 
   wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
