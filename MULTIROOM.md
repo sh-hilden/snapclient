@@ -82,9 +82,10 @@ Offline-Wächter greift nur **ohne** IP. Über 20 min kein Ton.
 ## Stabilität
 
 - WLAN-Ereignis-Task 4096 B statt 2304 B
-  (`CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE`): Der UDP-Logger formatiert jede
-  Logzeile auf dem Stack des Aufrufers (~2 KB) – Logs im Ereignis-Task liefen
-  über, sobald der Logger lief (Absturz beim Neuverbinden).
+  (`CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE`), eigene Tasks ebenfalls 4096 B:
+  Der UDP-Logger formatiert jede Logzeile auf dem Stack des Aufrufers (~2 KB).
+  Vorher stürzte das Board bei jedem WLAN-Neuverbinden ab (Stack-Trace nur
+  seriell, Verdacht: Ereignis-Task bzw. Steuer-Task); danach nicht mehr.
 - OTA-Routine ohne `ESP_ERROR_CHECK`-Abstürze, Empfangspuffer statisch.
 - **Absturz-Aufzeichnung** (`main/panic_record.c`, Linker-Wrap
   `esp_panic_handler`): Grund, Adresse und Task des letzten Absturzes
