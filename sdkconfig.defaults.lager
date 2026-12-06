@@ -1,0 +1,6 @@
+# Board-Override "Lager" (MAC 70:4B:CA:87:1A:84, snapclient-871a84).
+# Bauen mit: idf.py -B build-lager -D SDKCONFIG=build-lager/sdkconfig \
+#   -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.lager" build
+# Die PA-Endstufe im Lager ist schwach angekoppelt -> Codec-Ausgang +3 dB
+# (0x20). Fuer alle anderen Boards bleibt der saubere Standard 30 (0 dB).
+CONFIG_ES8388_DAC_OUTPUT_VOL=32

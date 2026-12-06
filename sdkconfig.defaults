@@ -77,4 +77,8 @@ CONFIG_ENABLE_LINEIN_PASSTHROUGH=y
 CONFIG_PM_ENABLE=n
 CONFIG_ES8388_DAC_OUTPUT_VOL=30
 CONFIG_WIFI_MAXIMUM_RETRY=0
+# Der UDP-Logger formatiert jede Logzeile auf dem Stack des Aufrufers (~2 KB).
+# Mit den Standard-2304 B lief der WLAN-Ereignis-Task bei Logs nach dem Start
+# des Loggers (Neuverbindung) ueber -> Absturz. 4096 B schaffen Reserve.
+CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096
 # <<< multiroom-hof

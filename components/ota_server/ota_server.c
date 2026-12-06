@@ -25,6 +25,7 @@ extern TaskHandle_t t_http_get_task;
 
 const int OTA_CONNECTED_BIT = BIT0;
 static const char *TAG = "OTA";
+volatile bool g_ota_in_progress = false;  // multiroom
 EventGroupHandle_t ota_event_group;
 /*socket*/
 static int connect_socket = 0;
@@ -33,8 +34,10 @@ void ota_server_task(void *param) {
   // xEventGroupWaitBits(ota_event_group, OTA_CONNECTED_BIT, false, true,
   // portMAX_DELAY);
 
-  // TODO: find a good place to verify app is working properly after OTA
-  esp_ota_mark_app_valid_cancel_rollback();
+  // multiroom: NICHT mehr hier bestaetigen - sonst griff der Rueckfall-Schutz
+  // nie. Bestaetigt wird in main/link_watchdog.c, sobald der Snapserver
+  // antwortet; klappt das nicht binnen 5 min, startet das Board neu und der
+  // Bootloader nimmt die vorige Firmware.
 
   ota_server_start_my();
   vTaskDelete(NULL);
@@ -157,6 +160,7 @@ void ota_server_start_my(void) {
   uint8_t old_percent_loaded;
 
   ESP_ERROR_CHECK(create_tcp_server());
+  g_ota_in_progress = true;  // multiroom: Waechter haelt still (link_watchdog.c)
   
   // We don't want any other thread running during this update.
   // SuspendAllThreads();
@@ -178,12 +182,17 @@ void ota_server_start_my(void) {
       ESP_LOG_ERROR);  // set all components to ERROR level  ESP_LOG_NONE
       
   int recv_len;
-  char ota_buff[OTA_BUFF_SIZE] = {0};
+  // multiroom: statisch statt 1 KB auf dem Task-Stack (dazu kommt pro
+  // Fortschrittszeile ~2 KB fuer den UDP-Logger)
+  static char ota_buff[OTA_BUFF_SIZE];
+  memset(ota_buff, 0, sizeof(ota_buff));
   bool is_req_body_started = false;
   int content_length = -1;
   int content_received = 0;
+  const char *fail = NULL;  // multiroom: Fehlergrund statt Absturz
 
-  esp_ota_handle_t ota_handle;
+  esp_ota_handle_t ota_handle = 0;
+  bool ota_begun = false;
 
   do {
     //	  ESP_LOGW (TAG, "stack free: %d",
@@ -194,20 +203,40 @@ void ota_server_start_my(void) {
     if (recv_len > 0) {
       if (!is_req_body_started) {
         const char *content_length_start = "Content-Length: ";
-        char *content_length_start_p = strstr(ota_buff, content_length_start) +
-                                       strlen(content_length_start);
-        sscanf(content_length_start_p, "%d", &content_length);
-        ESP_LOGI(TAG, "Detected content length: %d", content_length);
-        ESP_ERROR_CHECK(
-            esp_ota_begin(update_partition, content_length, &ota_handle));
         const char *header_end = "\r\n\r\n";
-        char *body_start_p = strstr(ota_buff, header_end) + strlen(header_end);
+        char *cl = strstr(ota_buff, content_length_start);
+        char *body_start_p = strstr(ota_buff, header_end);
+        if (!cl || !body_start_p) {
+          fail = "HTTP-Kopf ohne Content-Length oder Ende";
+          break;
+        }
+        sscanf(cl + strlen(content_length_start), "%d", &content_length);
+        ESP_LOGI(TAG, "Detected content length: %d", content_length);
+        if (content_length <= 0 ||
+            content_length > (int)update_partition->size) {
+          fail = "Content-Length ungueltig oder zu gross";
+          break;
+        }
+        if (esp_ota_begin(update_partition, content_length, &ota_handle) !=
+            ESP_OK) {
+          fail = "esp_ota_begin fehlgeschlagen";
+          break;
+        }
+        ota_begun = true;
+        body_start_p += strlen(header_end);
         int body_part_len = recv_len - (body_start_p - ota_buff);
-        esp_ota_write(ota_handle, body_start_p, body_part_len);
+        if (body_part_len > 0 &&
+            esp_ota_write(ota_handle, body_start_p, body_part_len) != ESP_OK) {
+          fail = "esp_ota_write fehlgeschlagen (kein gueltiges Image?)";
+          break;
+        }
         content_received += body_part_len;
         is_req_body_started = true;
       } else {
-        esp_ota_write(ota_handle, ota_buff, recv_len);
+        if (esp_ota_write(ota_handle, ota_buff, recv_len) != ESP_OK) {
+          fail = "esp_ota_write fehlgeschlagen";
+          break;
+        }
         content_received += recv_len;
 
         percent_loaded =
@@ -225,20 +254,27 @@ void ota_server_start_my(void) {
 
   ESP_LOGI(TAG, "OTA Transferred Finished: %d bytes", content_received);
 
-  char res_buff[128];
+  if (!fail && content_received != content_length) {
+    fail = "Uebertragung abgebrochen (unvollstaendig)";
+  }
+  if (!fail && esp_ota_end(ota_handle) != ESP_OK) {
+    ota_begun = false;  // esp_ota_end gibt den Handle auch im Fehlerfall frei
+    fail = "Image-Pruefung fehlgeschlagen (esp_ota_end)";
+  }
+  if (!fail && esp_ota_set_boot_partition(update_partition) != ESP_OK) {
+    fail = "esp_ota_set_boot_partition fehlgeschlagen";
+  }
+
+  char res_buff[160];
   int send_len;
-  send_len = sprintf(res_buff, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
-  send(connect_socket, res_buff, send_len, 0);
-  vTaskDelay(2000 / portTICK_PERIOD_MS);
-  close(connect_socket);
-
-  ESP_ERROR_CHECK(esp_ota_end(ota_handle));
-
-  esp_err_t err = esp_ota_set_boot_partition(update_partition);
-
-  if (err == ESP_OK) {
+  if (fail) {
+    if (ota_begun) esp_ota_abort(ota_handle);
+    ESP_LOGE(TAG, "!!! OTA fehlgeschlagen: %s – alte Firmware bleibt !!!", fail);
+    send_len = snprintf(res_buff, sizeof(res_buff),
+                        "HTTP/1.1 500 OTA failed\r\nContent-Length: %d\r\n\r\n%s",
+                        (int)strlen(fail), fail);
+  } else {
     const esp_partition_t *boot_partition = esp_ota_get_boot_partition();
-
     ESP_LOGI(TAG,
              "***********************************************************");
     ESP_LOGI(TAG, "OTA Successful");
@@ -246,11 +282,19 @@ void ota_server_start_my(void) {
              boot_partition->subtype, boot_partition->address);
     ESP_LOGI(TAG,
              "***********************************************************");
-  } else {
-    ESP_LOGI(TAG, "!!! OTA Failed !!!");
+    send_len = snprintf(res_buff, sizeof(res_buff),
+                        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
   }
+  send(connect_socket, res_buff, send_len, 0);
+  vTaskDelay(2000 / portTICK_PERIOD_MS);
+  close(connect_socket);
 
+  // Der Snapcast-Task wurde oben beendet -> in jedem Fall neu starten
+  // (bei Fehler mit der alten Firmware, ohne Absturz).
   ESP_LOGI(TAG, "restart system..");
-  
+  // multiroom: vorher sauber vom AP abmelden, sonst haelt der AP die alte
+  // Verbindung fest und weist die Neuanmeldung zunaechst ab (PMF).
+  esp_wifi_disconnect();
+  vTaskDelay(300 / portTICK_PERIOD_MS);
   esp_restart();
 }

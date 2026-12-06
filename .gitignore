@@ -1,4 +1,5 @@
 build
+build-*/
 libopus
 managed_components
 sdkconfig

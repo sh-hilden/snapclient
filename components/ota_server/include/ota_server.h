@@ -10,4 +10,8 @@ extern const int OTA_CONNECTED_BIT;
 void ota_server_task(void *param);
 void ota_server_start_my(void);
 
+// multiroom: true, sobald ein Update-Client verbunden ist (Waechter haelt still)
+#include <stdbool.h>
+extern volatile bool g_ota_in_progress;
+
 extern EventGroupHandle_t ota_event_group;

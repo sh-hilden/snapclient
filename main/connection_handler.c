@@ -1,4 +1,5 @@
 #include "connection_handler.h"
+#include "link_watchdog.h"
 
 #include "esp_log.h"
 #include "lwip/err.h"
@@ -269,6 +270,17 @@ static int receive_data(struct netbuf** firstNetBuf, bool isMuted,
         return -1;
       } else if (rc2 == ERR_TIMEOUT) {
         ESP_LOGD(TAG, "netconn rx timeout (%d)", rc2);
+        // multiroom: Der Server schweigt zu lange (link_watchdog.c). Ohne das
+        // hier wartete die Schleife bei einer toten Verbindung endlos.
+        if (link_wd_reconnect_requested()) {
+          ESP_LOGW(TAG, "Wächter: Server-Verbindung wird neu aufgebaut");
+          if (*firstNetBuf != NULL) {
+            netbuf_delete(*firstNetBuf);
+            *firstNetBuf = NULL;
+          }
+          netconn_close(lwipNetconn);
+          return -1;
+        }
       } else {
         ESP_LOGE(TAG, "netconn err %d", rc2);
       }

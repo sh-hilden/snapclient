@@ -57,6 +57,7 @@
 // flac decoder is implemented as a subcomponet from master git repo
 #include "FLAC/stream_decoder.h"
 #include "connection_handler.h"
+#include "link_watchdog.h"
 #include "ota_server.h"
 #include "player.h"
 #include "settings_manager.h"
@@ -1008,6 +1009,7 @@ int process_data(snapcast_protocol_parser_t *parser,
   if (parse_base_message(parser, &base_message_rx) != PARSER_OK) {
     return -1;  // restart connection
   }
+  link_wd_note_rx();  // multiroom: Lebenszeichen vom Server
   time_sync_data->now = esp_timer_get_time();
   base_message_rx.received.sec = time_sync_data->now / 1000000;
   base_message_rx.received.usec =
@@ -1194,6 +1196,8 @@ static void http_get_task(void *pvParameters) {
     ESP_LOGI(TAG, "sta mac: %s", mac_address);
 
     time_sync_data.now = esp_timer_get_time();
+
+    link_wd_session_start();  // multiroom: neue Server-Sitzung
 
     // init base message
     base_message_rx.type = SNAPCAST_MESSAGE_HELLO;
@@ -1691,6 +1695,10 @@ void app_main(void) {
   dsp_processor_init();  // Must init processor first (creates mutexes/semaphores)
   dsp_settings_init();   // Then settings can restore params into the processor
 #endif
+
+  // multiroom: Verbindungs-Wächter, Steuer-Port (UDP 9997) und Bestätigung
+  // einer frisch per OTA geladenen Firmware (vor dem Server-Task starten)
+  link_watchdog_start();
 
   xTaskCreatePinnedToCore(&ota_server_task, "ota", 14 * 256, NULL,
                           OTA_TASK_PRIORITY, &t_ota_task, OTA_TASK_CORE_ID);

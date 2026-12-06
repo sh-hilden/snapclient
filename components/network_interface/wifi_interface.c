@@ -72,6 +72,60 @@ static char mac_address[18];
 
 static int s_retry_num = 0;
 
+/* multiroom: WLAN-Verlauf im RAM. Verbindungs-Ereignisse beim Start passieren,
+   bevor der UDP-Logger läuft – sie wären sonst nie sichtbar. Abruf über den
+   Steuer-Port ("wlan", main/link_watchdog.c). */
+#define WIFI_HIST_N 8
+typedef struct {
+  int64_t t_ms;
+  bool connected;      // true: verbunden, false: getrennt
+  uint8_t bssid[6];
+  uint8_t channel;
+  int8_t rssi;
+  uint8_t reason;      // Trennungsgrund (wifi_err_reason_t, gekürzt)
+} wifi_hist_t;
+static wifi_hist_t s_hist[WIFI_HIST_N];
+static int s_hist_next = 0;
+static int s_hist_count = 0;
+static uint32_t s_disconnects = 0;
+
+static void hist_add(bool connected, const uint8_t *bssid, uint8_t channel,
+                     int rssi, int reason) {
+  wifi_hist_t *h = &s_hist[s_hist_next];
+  h->t_ms = esp_timer_get_time() / 1000;
+  h->connected = connected;
+  if (bssid) memcpy(h->bssid, bssid, 6); else memset(h->bssid, 0, 6);
+  h->channel = channel;
+  h->rssi = (int8_t)rssi;
+  h->reason = (uint8_t)(reason > 255 ? 255 : reason);
+  s_hist_next = (s_hist_next + 1) % WIFI_HIST_N;
+  if (s_hist_count < WIFI_HIST_N) s_hist_count++;
+}
+
+int wifi_history_text(char *buf, size_t len) {
+  int pos = snprintf(buf, len, "trennungen=%lu\n", (unsigned long)s_disconnects);
+  for (int i = 0; i < s_hist_count && pos < (int)len; i++) {
+    int idx = (s_hist_next - s_hist_count + i + WIFI_HIST_N) % WIFI_HIST_N;
+    wifi_hist_t *h = &s_hist[idx];
+    if (h->connected) {
+      pos += snprintf(buf + pos, len - pos,
+                      "%lld.%03llds verbunden %02x:%02x:%02x:%02x:%02x:%02x "
+                      "ch%u rssi%d\n",
+                      h->t_ms / 1000, h->t_ms % 1000, h->bssid[0], h->bssid[1],
+                      h->bssid[2], h->bssid[3], h->bssid[4], h->bssid[5],
+                      h->channel, h->rssi);
+    } else {
+      pos += snprintf(buf + pos, len - pos,
+                      "%lld.%03llds getrennt %02x:%02x:%02x:%02x:%02x:%02x "
+                      "grund%u rssi%d\n",
+                      h->t_ms / 1000, h->t_ms % 1000, h->bssid[0], h->bssid[1],
+                      h->bssid[2], h->bssid[3], h->bssid[4], h->bssid[5],
+                      h->reason, h->rssi);
+    }
+  }
+  return pos;
+}
+
 static esp_netif_t *esp_wifi_netif = NULL;
 
 static esp_netif_ip_info_t ip_info = {{0}, {0}, {0}};
@@ -88,7 +142,25 @@ static void event_handler(void *arg, esp_event_base_t event_base, int event_id,
   if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
     esp_wifi_connect();
   } else if (event_base == WIFI_EVENT &&
+             event_id == WIFI_EVENT_STA_CONNECTED) {
+    // multiroom: sichtbar machen, an welchem AP das Board hängt (die "wifi"-
+    // Logs stehen auf WARN, UniFi/HA haben für die Boards keinen Tracker)
+    wifi_event_sta_connected_t *ev = (wifi_event_sta_connected_t *)event_data;
+    wifi_ap_record_t ap;
+    int rssi = (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) ? ap.rssi : 0;
+    hist_add(true, ev->bssid, ev->channel, rssi, 0);
+    ESP_LOGI(TAG,
+             "WLAN verbunden: AP %02x:%02x:%02x:%02x:%02x:%02x, Kanal %d, "
+             "RSSI %d dBm",
+             ev->bssid[0], ev->bssid[1], ev->bssid[2], ev->bssid[3],
+             ev->bssid[4], ev->bssid[5], ev->channel, rssi);
+  } else if (event_base == WIFI_EVENT &&
              event_id == WIFI_EVENT_STA_DISCONNECTED) {
+    wifi_event_sta_disconnected_t *ev =
+        (wifi_event_sta_disconnected_t *)event_data;
+    s_disconnects++;
+    hist_add(false, ev->bssid, 0, ev->rssi, ev->reason);
+    ESP_LOGW(TAG, "WLAN getrennt: Grund %d, RSSI %d dBm", ev->reason, ev->rssi);
     if ((s_retry_num < WIFI_MAXIMUM_RETRY) || (WIFI_MAXIMUM_RETRY == 0)) {
       xSemaphoreTake(connIpSemaphoreHandle, portMAX_DELAY);
       connected = false;
@@ -214,6 +286,16 @@ static void wifi_offline_watchdog_task(void *pv) {
 }
 
 /**
+ * multiroom: WLAN trennen; der Event-Handler verbindet sofort neu. Weil
+ * scan_method = WIFI_ALL_CHANNEL_SCAN gesetzt ist, wird dabei der AP mit dem
+ * stärksten Signal gewählt (nicht der erste gefundene).
+ */
+void wifi_reassociate(void) {
+  ESP_LOGW(TAG, "WLAN wird neu verbunden (voller Scan)");
+  esp_wifi_disconnect();
+}
+
+/**
  */
 void wifi_start(void) {
   if (!connIpSemaphoreHandle) {
@@ -223,7 +305,7 @@ void wifi_start(void) {
   static bool offline_wd_started = false;
   if (!offline_wd_started) {
     offline_wd_started = true;
-    xTaskCreate(wifi_offline_watchdog_task, "wifi_offline_wd", 2560, NULL,
+    xTaskCreate(wifi_offline_watchdog_task, "wifi_offline_wd", 4096, NULL,
                 tskIDLE_PRIORITY + 1, NULL);
   }
 
@@ -253,6 +335,9 @@ void wifi_start(void) {
 
   wifi_config_t wifi_config;
   ESP_ERROR_CHECK(esp_wifi_get_config(WIFI_IF_STA, &wifi_config));
+  // multiroom: sort_method wirkt NUR mit vollem Kanal-Scan. Ohne ihn nimmt
+  // die Station den ersten AP mit passender SSID, nicht den stärksten.
+  wifi_config.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
   wifi_config.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
   ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
 
@@ -288,6 +373,9 @@ void wifi_start(void) {
           {
               .ssid = WIFI_SSID,
               .password = WIFI_PASSWORD,
+              // multiroom: sort_method wirkt NUR mit vollem Kanal-Scan. Ohne
+              // ihn nimmt die Station den ersten AP mit passender SSID.
+              .scan_method = WIFI_ALL_CHANNEL_SCAN,
               .sort_method = WIFI_CONNECT_AP_BY_SIGNAL,
               .threshold.authmode = WIFI_MIN_AUTHTYPE,
               .pmf_cfg = {.capable = true, .required = false},
@@ -296,6 +384,23 @@ void wifi_start(void) {
 
   /* Start Wi-Fi station */
   ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+
+  // multiroom: Ohne eingebaute Zugangsdaten (sdkconfig leer, z. B. Build ohne
+  // das lokale WLAN-Passwort) die im NVS gespeicherten des Boards nehmen. Die
+  // legt esp_wifi_set_config() bei jedem Start dort ab (WIFI_STORAGE_FLASH).
+  if (strlen(WIFI_SSID) == 0) {
+    wifi_config_t stored = {0};
+    if (esp_wifi_get_config(WIFI_IF_STA, &stored) == ESP_OK &&
+        stored.sta.ssid[0] != 0) {
+      memcpy(wifi_config.sta.ssid, stored.sta.ssid, sizeof(stored.sta.ssid));
+      memcpy(wifi_config.sta.password, stored.sta.password,
+             sizeof(stored.sta.password));
+      ESP_LOGW(TAG, "keine WLAN-Daten im Build: nutze gespeicherte (SSID %s)",
+               (const char *)wifi_config.sta.ssid);
+    } else {
+      ESP_LOGE(TAG, "keine WLAN-Daten im Build und keine gespeicherten!");
+    }
+  }
   ESP_ERROR_CHECK(esp_wifi_set_config(ESP_IF_WIFI_STA, &wifi_config));
 
   ESP_ERROR_CHECK(esp_event_handler_register(

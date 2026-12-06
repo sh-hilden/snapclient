@@ -123,6 +123,9 @@ bool playerstarted = false;
 // Monotonic counter of real audio bytes pushed to I2S; read by the audio
 // watchdog in main.c to detect a stalled playback path.
 volatile uint32_t g_audio_i2s_seq = 0;
+// multiroom: Zähler harter Resyncs (Hinweis auf schlechte Verbindung), für
+// den Verbindungs-Wächter in main/link_watchdog.c
+volatile uint32_t g_hard_resync_count = 0;
 
 extern void audio_set_mute(bool mute);
 extern void audio_dac_enable(bool enabled);
@@ -1747,6 +1750,7 @@ static void player_task(void *pvParameters) {
           
           int msgWaiting = uxQueueMessagesWaiting(pcmChkQHdl);
 
+          g_hard_resync_count++;
           ESP_LOGW(TAG,
                    "RESYNCING HARD 1: age %lldus, latency %lldus, free %d, "
                    "largest block %d, rssi: %d, left in queue %d",
@@ -2019,6 +2023,7 @@ static void player_task(void *pvParameters) {
             wifi_ap_record_t ap;
             esp_wifi_sta_get_ap_info(&ap);
 
+            g_hard_resync_count++;
             ESP_LOGW(TAG,
                      "RESYNCING HARD 2: age %lldus, latency %lldus, free "
                      "%d, largest block %d, %d, rssi: %d",

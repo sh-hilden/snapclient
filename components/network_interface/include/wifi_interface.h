@@ -21,4 +21,12 @@
 bool wifi_get_ip(esp_netif_ip_info_t *ip);
 void wifi_start(void);
 
+/* multiroom: WLAN trennen und neu verbinden (voller Scan -> stärkster AP).
+   Für den Verbindungs-Wächter (main/link_watchdog.c). */
+void wifi_reassociate(void);
+
+/* multiroom: WLAN-Verlauf (letzte Verbindungen/Trennungen) als Text. */
+#include <stddef.h>
+int wifi_history_text(char *buf, size_t len);
+
 #endif /* _WIFI_INTERFACE_H_ */
