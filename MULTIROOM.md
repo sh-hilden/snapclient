@@ -67,8 +67,11 @@ Offline-Wächter greift nur **ohne** IP. Über 20 min kein Ton.
 - **Schwache Verbindung:** RSSI > 120 s unter −80 dBm oder ≥ 10 harte Resyncs
   pro Minute → WLAN neu verbinden, höchstens alle 15 min, **nie** Neustart.
 - **Startprüfung:** 30 s nach dem Start bei RSSI < −80 einmal neu verbinden.
-  Hintergrund: Nach einem abrupten Neustart landete das Lager-Board mehrfach
-  bei einem entfernten AP (−90 dBm) statt beim nahen (−59 dBm).
+  Hintergrund: Nach einem abrupten Neustart ohne Abmelden (Absturz,
+  Stromausfall) landet das Lager-Board beim entfernten AP (−86…−90 dBm) statt
+  beim nahen (−59 dBm) und bleibt dort. So am 05.12.2026 nach einem kurzen
+  Stromausfall. Im Test (Neustart nach Absturz): nach 2,5 s am entfernten AP,
+  Startprüfung bei 30 s, nach 32,6 s am nahen.
 - Während eines OTA-Updates hält der Wächter still.
 
 ## WLAN (`components/network_interface/wifi_interface.c`)
